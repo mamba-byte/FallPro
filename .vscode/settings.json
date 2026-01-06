@@ -1,0 +1,9 @@
+{
+    "files.associations": {
+        "*.dbclient-js": "javascript",
+        "string": "cpp",
+        "cstdlib": "cpp",
+        "ctime": "cpp",
+        "chrono": "cpp"
+    }
+}

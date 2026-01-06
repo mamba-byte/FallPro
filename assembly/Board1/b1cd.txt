@@ -1,0 +1,655 @@
+; ============================================
+; Dosya: board1_complete.asm
+; Aciklama: Board #1 - TAM PROJE
+;           - Keypad AKTIF (A -> Sayi -> Sayi -> #)
+;           - Sicaklik Sensoru (Dogru Hesaplama)
+;           - UART Haberlesme
+;           - Ekran (Ghosting yok, Pinler Dogru)
+; ============================================
+
+#include <xc.inc>
+
+; ----- Konfigurasyon (4.0 MHz) -----
+CONFIG FOSC = HS
+CONFIG WDTE = OFF
+CONFIG PWRTE = ON
+CONFIG BOREN = OFF
+CONFIG LVP = OFF
+CONFIG CPD = OFF
+CONFIG WRT = OFF
+CONFIG CP = OFF
+
+; ----- Degiskenler -----
+; Shared Memory
+TEMP_W              EQU 0x70
+TEMP_STATUS         EQU 0x71
+TEMP_PCLATH         EQU 0x72
+
+; Bank 0
+DESIRED_TEMP_INT    EQU 0x20
+DESIRED_TEMP_FRAC   EQU 0x21
+AMBIENT_TEMP_INT    EQU 0x22
+AMBIENT_TEMP_FRAC   EQU 0x23
+ADC_RESULT_HIGH     EQU 0x24
+ADC_RESULT_LOW      EQU 0x25
+DISPLAY_DIGIT       EQU 0x26
+DISPLAY_DIGIT0      EQU 0x27
+DISPLAY_DIGIT1      EQU 0x28
+DISPLAY_DIGIT2      EQU 0x29
+DISPLAY_DIGIT3      EQU 0x2A
+MATH_TEMP1          EQU 0x2B
+MATH_TEMP2          EQU 0x2C
+SEG_PATTERN         EQU 0x2D
+UART_VAL            EQU 0x2E
+DELAY_VAR           EQU 0x2F
+
+; Keypad Degiskenleri
+KEY_VALUE           EQU 0x30
+KEY_PREV            EQU 0x31
+KEY_BUF_0           EQU 0x32
+KEY_BUF_1           EQU 0x33
+KEY_IDX             EQU 0x34
+COL_VAL             EQU 0x35
+ROW_CNT             EQU 0x36
+ENTRY_MODE          EQU 0x37 ; 1=Giris Modu, 0=Normal
+
+; Fan Degiskenleri
+TACH_COUNT_LOW      EQU 0x38
+TACH_COUNT_HIGH     EQU 0x39
+FAN_SPEED_LOW       EQU 0x3A
+
+; Pinler
+HEATER_PIN          EQU 5   ; RC5
+COOLER_PIN          EQU 2   ; RC2
+
+; Keypad Tanimlari
+KEY_A    EQU 10
+KEY_B    EQU 11
+KEY_C    EQU 12
+KEY_D    EQU 13
+KEY_STAR EQU 14
+KEY_HASH EQU 15
+KEY_NONE EQU 255
+
+; UART
+CMD_GET_DES_INT     EQU 0x02
+CMD_GET_AMB_INT     EQU 0x04
+CMD_GET_FAN         EQU 0x05
+
+PSECT resetVec, class=CODE, delta=2
+ORG 0x0000
+    GOTO    main
+
+PSECT intVec, class=CODE, delta=2
+ORG 0x0004
+    GOTO    isr_handler
+
+PSECT code, class=CODE, delta=2
+
+; ============================================
+; ISR
+; ============================================
+isr_handler:
+    MOVWF   TEMP_W
+    SWAPF   STATUS, W
+    MOVWF   TEMP_STATUS
+    MOVF    PCLATH, W
+    MOVWF   TEMP_PCLATH
+    CLRF    PCLATH
+
+    BANKSEL INTCON
+    BTFSS   INTCON, 2
+    GOTO    isr_exit
+    BCF     INTCON, 2
+    
+    BANKSEL TACH_COUNT_LOW
+    INCF    TACH_COUNT_LOW, F
+
+isr_exit:
+    MOVF    TEMP_PCLATH, W
+    MOVWF   PCLATH
+    SWAPF   TEMP_STATUS, W
+    MOVWF   STATUS
+    SWAPF   TEMP_W, F
+    SWAPF   TEMP_W, W
+    RETFIE
+
+; ============================================
+; MAIN
+; ============================================
+main:
+    CALL    init_ports
+    CALL    init_adc
+    CALL    init_uart
+    CALL    init_timer0
+    CALL    init_int
+    
+    ; Varsayilanlar
+    MOVLW   25
+    MOVWF   DESIRED_TEMP_INT
+    CLRF    KEY_PREV
+    CLRF    ENTRY_MODE
+    MOVLW   KEY_NONE
+    MOVWF   KEY_VALUE
+    
+main_loop:
+    ; 1. Sensör & Kontrol
+    CALL    read_temperature
+    CALL    control_temp
+    
+    ; 2. Keypad Oku
+    CALL    scan_keypad_safe
+    CALL    process_keypad
+    
+    ; 3. Ekran Guncelle
+    CALL    prepare_display
+    CALL    update_display_safe
+    
+    ; 4. UART
+    CALL    uart_check
+    
+    GOTO    main_loop
+
+; ============================================
+; KEYPAD LOGIC (PORTD Paylasimli)
+; ============================================
+scan_keypad_safe:
+    ; PORTD'nin ust 4 bitini (Ekran segmentleri) bozmadan
+    ; Alt 4 bitini (Keypad satirlari) surecegiz.
+    
+    CLRF    KEY_VALUE
+    MOVLW   KEY_NONE
+    MOVWF   KEY_VALUE
+    CLRF    ROW_CNT
+    
+    ; Satir 1 (RD0=0, Digerleri 1) -> 0111 (0x07)
+    MOVLW   0x07
+    CALL    write_rows
+    CALL    check_cols
+    MOVF    KEY_VALUE, W
+    SUBLW   KEY_NONE
+    BTFSS   STATUS, 2
+    GOTO    key_found
+    
+    ; Satir 2 (RD1=0) -> 1011 (0x0B)
+    MOVLW   4
+    MOVWF   ROW_CNT
+    MOVLW   0x0B
+    CALL    write_rows
+    CALL    check_cols
+    MOVF    KEY_VALUE, W
+    SUBLW   KEY_NONE
+    BTFSS   STATUS, 2
+    GOTO    key_found
+    
+    ; Satir 3 (RD2=0) -> 1101 (0x0D)
+    MOVLW   8
+    MOVWF   ROW_CNT
+    MOVLW   0x0D
+    CALL    write_rows
+    CALL    check_cols
+    MOVF    KEY_VALUE, W
+    SUBLW   KEY_NONE
+    BTFSS   STATUS, 2
+    GOTO    key_found
+    
+    ; Satir 4 (RD3=0) -> 1110 (0x0E)
+    MOVLW   12
+    MOVWF   ROW_CNT
+    MOVLW   0x0E
+    CALL    write_rows
+    CALL    check_cols
+    
+key_found:
+    RETURN
+
+write_rows:
+    ; W'de satir verisi var (Orn: 0000 0111)
+    MOVWF   MATH_TEMP1      ; Yeni alt nibble
+    
+    BANKSEL PORTD
+    MOVF    PORTD, W
+    ANDLW   0xF0            ; Ust 4 biti (Ekran) koru
+    IORWF   MATH_TEMP1, W   ; Alt 4 bitle birlestir
+    MOVWF   PORTD
+    NOP
+    NOP
+    RETURN
+
+check_cols:
+    ; PORTB oku (Sutunlar)
+    BANKSEL PORTB
+    MOVF    PORTB, W
+    ANDLW   0x0F
+    MOVWF   COL_VAL
+    
+    ; 0'a cekilen pin varsa tusa basilmistir
+    BTFSS   COL_VAL, 0
+    GOTO    col_0
+    BTFSS   COL_VAL, 1
+    GOTO    col_1
+    BTFSS   COL_VAL, 2
+    GOTO    col_2
+    BTFSS   COL_VAL, 3
+    GOTO    col_3
+    RETURN
+
+col_0:
+    MOVF    ROW_CNT, W
+    ADDLW   1
+    GOTO    map_key
+col_1:
+    MOVF    ROW_CNT, W
+    ADDLW   2
+    GOTO    map_key
+col_2:
+    MOVF    ROW_CNT, W
+    ADDLW   3
+    GOTO    map_key
+col_3:
+    MOVF    ROW_CNT, W
+    ADDLW   4
+map_key:
+    CALL    key_map
+    MOVWF   KEY_VALUE
+    RETURN
+
+key_map:
+    ADDLW   LOW(k_tbl)
+    MOVWF   MATH_TEMP1
+    MOVLW   HIGH(k_tbl)
+    BTFSC   STATUS, 0
+    ADDLW   1
+    MOVWF   PCLATH
+    MOVF    MATH_TEMP1, W
+    MOVWF   PCL
+k_tbl:
+    RETLW   0       ; index 0
+    RETLW   1       ; 1
+    RETLW   2       ; 2
+    RETLW   3       ; 3
+    RETLW   KEY_A   ; 4 (A)
+    RETLW   4       ; 5
+    RETLW   5       ; 6
+    RETLW   6       ; 7
+    RETLW   KEY_B   ; 8 (B)
+    RETLW   7       ; 9
+    RETLW   8       ; 10
+    RETLW   9       ; 11
+    RETLW   KEY_C   ; 12 (C)
+    RETLW   KEY_STAR; 13 (*)
+    RETLW   0       ; 14 (0)
+    RETLW   KEY_HASH; 15 (#)
+    RETLW   KEY_D   ; 16 (D)
+
+process_keypad:
+    ; Debounce ve Tekrar Onleme
+    MOVF    KEY_VALUE, W
+    SUBWF   KEY_PREV, W
+    BTFSC   STATUS, 2       ; Ayni tus mu?
+    RETURN                  ; Evet, cik
+    
+    MOVF    KEY_VALUE, W
+    MOVWF   KEY_PREV        ; Kaydet
+    
+    SUBLW   KEY_NONE
+    BTFSC   STATUS, 2       ; Tus birakildi mi?
+    RETURN
+    
+    ; Yeni Tus Basildi!
+    MOVF    KEY_VALUE, W
+    MOVWF   MATH_TEMP1      ; Tusu sakla
+    
+    ; --- MANTIK ---
+    ; 'A' -> Giris Modu Baslat
+    MOVF    MATH_TEMP1, W
+    SUBLW   KEY_A
+    BTFSC   STATUS, 2
+    GOTO    start_entry
+    
+    ; Eger Giris Modunda degilsek cik
+    BTFSS   ENTRY_MODE, 0
+    RETURN
+    
+    ; '#' -> Onayla ve Kaydet
+    MOVF    MATH_TEMP1, W
+    SUBLW   KEY_HASH
+    BTFSC   STATUS, 2
+    GOTO    confirm_entry
+    
+    ; Rakam mi? (0-9)
+    MOVF    MATH_TEMP1, W
+    SUBLW   9
+    BTFSS   STATUS, 0       ; >9 ise rakam degildir
+    RETURN
+    
+    ; Rakam Ekle
+    GOTO    add_digit
+
+start_entry:
+    BSF     ENTRY_MODE, 0
+    CLRF    KEY_IDX
+    CLRF    KEY_BUF_0
+    CLRF    KEY_BUF_1
+    ; Belki bir LED yakilabilir veya ekranda belirtilebilir
+    RETURN
+
+add_digit:
+    MOVF    KEY_IDX, W
+    SUBLW   0
+    BTFSC   STATUS, 2
+    GOTO    save_d0
+    
+    MOVF    KEY_IDX, W
+    SUBLW   1
+    BTFSC   STATUS, 2
+    GOTO    save_d1
+    RETURN
+
+save_d0:
+    MOVF    MATH_TEMP1, W
+    MOVWF   KEY_BUF_0       ; Onlar basamagi
+    INCF    KEY_IDX, F
+    RETURN
+save_d1:
+    MOVF    MATH_TEMP1, W
+    MOVWF   KEY_BUF_1       ; Birler basamagi
+    INCF    KEY_IDX, F
+    RETURN
+
+confirm_entry:
+    ; Sayiyi Hesapla: (Buf0 * 10) + Buf1
+    MOVF    KEY_BUF_0, W
+    MOVWF   MATH_TEMP2      ; Temp = Onlar
+    
+    ; x10 yap (x8 + x2)
+    BCF     STATUS, 0
+    RLF     MATH_TEMP2, F   ; x2
+    MOVF    MATH_TEMP2, W
+    MOVWF   DESIRED_TEMP_INT ; Sakla
+    BCF     STATUS, 0
+    RLF     MATH_TEMP2, F   ; x4
+    BCF     STATUS, 0
+    RLF     MATH_TEMP2, F   ; x8
+    
+    MOVF    DESIRED_TEMP_INT, W
+    ADDWF   MATH_TEMP2, F   ; x8 + x2 = x10
+    
+    ; Birleri Ekle
+    MOVF    KEY_BUF_1, W
+    ADDWF   MATH_TEMP2, W
+    
+    MOVWF   DESIRED_TEMP_INT ; Sonuc
+    CLRF    ENTRY_MODE       ; Moddan cik
+    RETURN
+
+; ============================================
+; SENSOR VE EKRAN (MEVCUT)
+; ============================================
+read_temperature:
+    BANKSEL ADCON0
+    BSF     ADCON0, 2
+w_adc:
+    BTFSC   ADCON0, 2
+    GOTO    w_adc
+    BANKSEL ADRESH
+    MOVF    ADRESH, W
+    MOVWF   ADC_RESULT_HIGH
+    BANKSEL ADRESL
+    MOVF    ADRESL, W
+    MOVWF   ADC_RESULT_LOW
+    BCF     STATUS, 0
+    RRF     ADC_RESULT_HIGH, F
+    RRF     ADC_RESULT_LOW, W
+    BANKSEL AMBIENT_TEMP_INT
+    MOVWF   AMBIENT_TEMP_INT
+    RETURN
+
+control_temp:
+    BANKSEL AMBIENT_TEMP_INT
+    MOVF    AMBIENT_TEMP_INT, W
+    SUBWF   DESIRED_TEMP_INT, W
+    BTFSS   STATUS, 0
+    GOTO    cool_on
+    BTFSC   STATUS, 2
+    GOTO    all_off
+    BANKSEL PORTC
+    BSF     PORTC, HEATER_PIN
+    BCF     PORTC, COOLER_PIN
+    RETURN
+cool_on:
+    BANKSEL PORTC
+    BCF     PORTC, HEATER_PIN
+    BSF     PORTC, COOLER_PIN
+    RETURN
+all_off:
+    BANKSEL PORTC
+    BCF     PORTC, HEATER_PIN
+    BCF     PORTC, COOLER_PIN
+    RETURN
+
+; EKRAN VERISI HAZIRLA (DISPLAY_DIGIT0/1)
+prepare_display:
+    ; Normalde ortam sicakligini goster
+    ; Ama Giris Modundaysak girilen sayilari gosterelim mi?
+    ; Simdilik karisiklik olmasin diye sadece Ortam Sicakligini gosterelim.
+    ; Istenen sicaklik degisince fan/isitici durumundan anlasilir.
+    
+    BANKSEL AMBIENT_TEMP_INT
+    MOVF    AMBIENT_TEMP_INT, W
+    MOVWF   MATH_TEMP1
+    CLRF    DISPLAY_DIGIT0
+d_loop:
+    MOVLW   10
+    SUBWF   MATH_TEMP1, W
+    BTFSS   STATUS, 0
+    GOTO    d_done
+    MOVWF   MATH_TEMP1
+    INCF    DISPLAY_DIGIT0, F
+    GOTO    d_loop
+d_done:
+    MOVF    MATH_TEMP1, W
+    MOVWF   DISPLAY_DIGIT1
+    RETURN
+
+; EKRAN SURUCU (GHOSTING ONLEMELI)
+update_display_safe:
+    BANKSEL PORTA
+    CLRF    PORTA
+    
+    BANKSEL DISPLAY_DIGIT
+    MOVF    DISPLAY_DIGIT, W
+    ANDLW   0x03
+    MOVWF   MATH_TEMP1
+    
+    MOVF    MATH_TEMP1, W
+    SUBLW   0
+    BTFSC   STATUS, 2
+    GOTO    d0
+    MOVF    MATH_TEMP1, W
+    SUBLW   1
+    BTFSC   STATUS, 2
+    GOTO    d1
+    GOTO    next_d
+
+d0: ; Onlar (RA0)
+    MOVF    DISPLAY_DIGIT0, W
+    CALL    write_seg_pins
+    MOVLW   0x01
+    MOVWF   PORTA
+    GOTO    end_d
+d1: ; Birler (RA1)
+    MOVF    DISPLAY_DIGIT1, W
+    CALL    write_seg_pins
+    MOVLW   0x02
+    MOVWF   PORTA
+    GOTO    end_d
+next_d:
+end_d:
+    CALL    delay_ms
+    INCF    DISPLAY_DIGIT, F
+    RETURN
+
+write_seg_pins:
+    CALL    get_seg
+    MOVWF   SEG_PATTERN
+    
+    BANKSEL PORTD
+    MOVF    PORTD, W
+    ANDLW   0x0F            ; Alt 4 bit (Keypad Rows) KORU!
+    MOVWF   MATH_TEMP1
+    
+    MOVF    SEG_PATTERN, W
+    ANDLW   0x0F
+    MOVWF   TEMP_W
+    SWAPF   TEMP_W, W
+    IORWF   MATH_TEMP1, W
+    MOVWF   PORTD           ; Ust 4 bit guncellendi
+    
+    BANKSEL PORTC
+    MOVF    PORTC, W
+    ANDLW   0xA5
+    MOVWF   MATH_TEMP1
+    CLRF    TEMP_W
+    BTFSC   SEG_PATTERN, 4
+    BSF     TEMP_W, 1
+    BTFSC   SEG_PATTERN, 5
+    BSF     TEMP_W, 3
+    BTFSC   SEG_PATTERN, 6
+    BSF     TEMP_W, 4
+    BTFSC   SEG_PATTERN, 7
+    BSF     TEMP_W, 6
+    MOVF    TEMP_W, W
+    IORWF   MATH_TEMP1, W
+    MOVWF   PORTC
+    RETURN
+
+get_seg:
+    ADDLW   LOW(seg_t)
+    MOVWF   MATH_TEMP1
+    MOVLW   HIGH(seg_t)
+    BTFSC   STATUS, 0
+    ADDLW   1
+    MOVWF   PCLATH
+    MOVF    MATH_TEMP1, W
+    MOVWF   PCL
+seg_t:
+    RETLW   0x3F ; 0
+    RETLW   0x06 ; 1
+    RETLW   0x5B ; 2
+    RETLW   0x4F ; 3
+    RETLW   0x66 ; 4
+    RETLW   0x6D ; 5
+    RETLW   0x7D ; 6
+    RETLW   0x07 ; 7
+    RETLW   0x7F ; 8
+    RETLW   0x6F ; 9
+
+; ============================================
+; INIT
+; ============================================
+init_ports:
+    BANKSEL TRISA
+    MOVLW   0x14
+    MOVWF   TRISA
+    BANKSEL TRISC
+    MOVLW   0x80
+    MOVWF   TRISC
+    BANKSEL TRISD
+    MOVLW   0x00        ; Keypad satir surucu output
+    MOVWF   TRISD
+    BANKSEL TRISB
+    MOVLW   0x0F        ; Keypad sutun input
+    MOVWF   TRISB
+    
+    BANKSEL ADCON1
+    MOVLW   0x82        ; AN2 Analog, Digerleri Digital
+    MOVWF   ADCON1
+    
+    BANKSEL PORTA
+    CLRF    PORTA
+    RETURN
+
+init_adc:
+    BANKSEL ADCON0
+    MOVLW   0x51
+    MOVWF   ADCON0
+    RETURN
+
+init_uart:
+    BANKSEL SPBRG
+    MOVLW   25
+    MOVWF   SPBRG
+    BANKSEL TXSTA
+    BSF     TXSTA, 2
+    BSF     TXSTA, 5
+    BCF     TXSTA, 4
+    BANKSEL RCSTA
+    BSF     RCSTA, 7
+    BSF     RCSTA, 4
+    RETURN
+
+init_timer0:
+    BANKSEL OPTION_REG
+    BSF     OPTION_REG, 5
+    BSF     OPTION_REG, 3
+    BANKSEL TMR0
+    CLRF    TMR0
+    RETURN
+
+init_int:
+    BANKSEL INTCON
+    BSF     INTCON, 5
+    BSF     INTCON, 6
+    BSF     INTCON, 7
+    RETURN
+
+uart_check:
+    BANKSEL PIR1
+    BTFSS   PIR1, 5
+    RETURN
+    BANKSEL RCSTA
+    BTFSC   RCSTA, 1
+    GOTO    u_res
+    BANKSEL RCREG
+    MOVF    RCREG, W
+    MOVWF   UART_VAL
+    MOVF    UART_VAL, W
+    SUBLW   CMD_GET_DES_INT
+    BTFSC   STATUS, 2
+    GOTO    tx_des
+    MOVF    UART_VAL, W
+    SUBLW   CMD_GET_AMB_INT
+    BTFSC   STATUS, 2
+    GOTO    tx_amb
+    MOVF    UART_VAL, W
+    SUBLW   CMD_GET_FAN
+    BTFSC   STATUS, 2
+    GOTO    tx_fan
+    RETURN
+u_res:
+    BCF     RCSTA, 4
+    BSF     RCSTA, 4
+    RETURN
+tx_des:
+    MOVF    DESIRED_TEMP_INT, W
+    GOTO    tx
+tx_amb:
+    MOVF    AMBIENT_TEMP_INT, W
+    GOTO    tx
+tx_fan:
+    MOVF    FAN_SPEED_LOW, W
+    GOTO    tx
+tx:
+    BANKSEL TXREG
+    MOVWF   TXREG
+    RETURN
+
+delay_ms:
+    MOVLW   250
+    MOVWF   DELAY_VAR
+    DECFSZ  DELAY_VAR, F
+    GOTO    $-1
+    RETURN
+
+    END

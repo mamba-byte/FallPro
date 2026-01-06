@@ -1,0 +1,432 @@
+#include <xc.inc>
+
+; ----- Konfigurasyon (4.0 MHz) -----
+CONFIG FOSC = HS
+CONFIG WDTE = OFF
+CONFIG PWRTE = ON
+CONFIG BOREN = OFF
+CONFIG LVP = OFF
+CONFIG CPD = OFF
+CONFIG WRT = OFF
+CONFIG CP = OFF
+
+; ----- Pin Tanimlari -----
+LCD_RS_BIT      EQU 2       ; RD2
+LCD_EN_BIT      EQU 3       ; RD3
+LCD_RW_BIT      EQU 0       ; RD0
+
+; Degiskenler
+TEMP_W          EQU 0x70
+TEMP_STATUS     EQU 0x71
+DESIRED_CURTAIN EQU 0x20
+CURRENT_CURTAIN EQU 0x21
+LDR_VALUE       EQU 0x22
+STEP_INDEX      EQU 0x23
+DELAY_VAR       EQU 0x24
+DELAY_VAR2      EQU 0x25
+UART_VAL        EQU 0x26
+REMOTE_TEMP     EQU 0x27    ; Board 1'den gelen sicaklik
+COMM_TIMER      EQU 0x28    ; Haberlesme zamanlayicisi
+BMP_VAL         EQU 0x29    ; BMP180 ham veri
+
+; Board 1 Komutlari
+CMD_GET_TEMP    EQU 0x04    
+
+PSECT resetVec, class=CODE, delta=2
+ORG 0x0000
+    GOTO    main
+
+PSECT code, class=CODE, delta=2
+
+main:
+    CALL    init_ports
+    CALL    init_uart
+    
+    ; --- BMP180 ICIN I2C MODULU BASLATMA (EKLENDI) ---
+    BANKSEL SSPSTAT
+    MOVLW   0x80            ; SMP: Standard Speed
+    MOVWF   SSPSTAT
+    BANKSEL SSPCON
+    MOVLW   0x28            ; Master mode aktif
+    MOVWF   SSPCON
+    BANKSEL SSPADD
+    MOVLW   0x09            ; 100kHz
+    MOVWF   SSPADD
+    
+    CALL    init_lcd
+    
+    CLRF    REMOTE_TEMP
+    CLRF    COMM_TIMER
+    CLRF    BMP_VAL
+    
+    CALL    lcd_clear
+    MOVLW   'B'
+    CALL    lcd_data
+    MOVLW   'a'
+    CALL    lcd_data
+    MOVLW   'g'
+    CALL    lcd_data
+    MOVLW   'l'
+    CALL    lcd_data
+    MOVLW   'a'
+    CALL    lcd_data
+    MOVLW   'n'
+    CALL    lcd_data
+    MOVLW   'i'
+    CALL    lcd_data
+    MOVLW   'y'
+    CALL    lcd_data
+    MOVLW   'o'
+    CALL    lcd_data
+    MOVLW   'r'
+    CALL    lcd_data
+    MOVLW   '.'
+    CALL    lcd_data
+    CALL    delay_long
+    CALL    lcd_clear
+
+main_loop:
+    CALL    read_ldr
+    CALL    decide_curtain
+    CALL    drive_motor
+    
+    ; --- BMP180 OKUMA (EKLENDI) ---
+    CALL    read_bmp180
+    
+    INCF    COMM_TIMER, F
+    MOVLW   20              
+    SUBWF   COMM_TIMER, W
+    BTFSC   STATUS, 0       
+    CALL    ask_remote_temp
+    
+    CALL    uart_check_response
+    CALL    update_screen_connected
+    
+    GOTO    main_loop
+
+; --- BMP180 OKUMA RUTINI (EKLENDI) ---
+read_bmp180:
+    BANKSEL SSPCON2
+    BSF     SSPCON2, 0      ; Start
+    BTFSC   SSPCON2, 0
+    GOTO    $-1
+    BANKSEL SSPBUF
+    MOVLW   0xEE            ; BMP180 Adresi
+    MOVWF   SSPBUF
+    BANKSEL SSPSTAT
+    BTFSC   SSPSTAT, 2
+    GOTO    $-1
+    BANKSEL SSPBUF
+    MOVF    SSPBUF, W
+    BANKSEL BMP_VAL
+    MOVWF   BMP_VAL         ; Bar degerini al
+    BANKSEL SSPCON2
+    BSF     SSPCON2, 2      ; Stop
+    BTFSC   SSPCON2, 2
+    GOTO    $-1
+    RETURN
+
+ask_remote_temp:
+    CLRF    COMM_TIMER      
+    BANKSEL TXREG
+    MOVLW   CMD_GET_TEMP
+    MOVWF   TXREG
+wait_tx:
+    BANKSEL TXSTA
+    BTFSS   TXSTA, 1        
+    GOTO    wait_tx
+    RETURN
+
+uart_check_response:
+    BANKSEL PIR1
+    BTFSS   PIR1, 5         
+    RETURN                  
+    BANKSEL RCSTA
+    BTFSC   RCSTA, 1        
+    GOTO    uart_err
+    BANKSEL RCREG
+    MOVF    RCREG, W
+    BANKSEL REMOTE_TEMP
+    MOVWF   REMOTE_TEMP     
+    RETURN
+
+uart_err:
+    BCF     RCSTA, 4
+    BSF     RCSTA, 4
+    RETURN
+
+init_ports:
+    BANKSEL TRISA
+    MOVLW   0xFF
+    MOVWF   TRISA
+    BANKSEL TRISB
+    MOVLW   0x30        ; RB4-RB5 I2C icin giris
+    MOVWF   TRISB
+    BANKSEL TRISC
+    MOVLW   0x80        
+    MOVWF   TRISC
+    BANKSEL TRISD
+    CLRF    TRISD
+    BANKSEL PORTD
+    CLRF    PORTD
+    BANKSEL ADCON1
+    MOVLW   0x0E        
+    MOVWF   ADCON1
+    BANKSEL ADCON0
+    MOVLW   0x41
+    MOVWF   ADCON0
+    BANKSEL PORTB
+    CLRF    PORTB
+    RETURN
+
+init_uart:
+    BANKSEL SPBRG
+    MOVLW   25          
+    MOVWF   SPBRG
+    BANKSEL TXSTA
+    BSF     TXSTA, 2
+    BSF     TXSTA, 5
+    BCF     TXSTA, 4
+    BANKSEL RCSTA
+    BSF     RCSTA, 7
+    BSF     RCSTA, 4
+    RETURN
+
+init_lcd:
+    CALL    delay_long
+    BANKSEL PORTD
+    BCF     PORTD, LCD_RW_BIT
+    BCF     PORTD, LCD_RS_BIT
+    BCF     PORTD, LCD_EN_BIT
+    MOVLW   0x03
+    CALL    lcd_inject
+    CALL    delay_short
+    MOVLW   0x03
+    CALL    lcd_inject
+    CALL    delay_short
+    MOVLW   0x03
+    CALL    lcd_inject
+    CALL    delay_short
+    MOVLW   0x02
+    CALL    lcd_inject
+    CALL    delay_short
+    MOVLW   0x28
+    CALL    lcd_cmd
+    MOVLW   0x0C
+    CALL    lcd_cmd
+    MOVLW   0x06
+    CALL    lcd_cmd
+    MOVLW   0x01
+    CALL    lcd_cmd
+    CALL    delay_long
+    RETURN
+
+read_ldr:
+    BANKSEL ADCON0
+    BSF     ADCON0, 2
+wait_adc:
+    BTFSC   ADCON0, 2
+    GOTO    wait_adc
+    BANKSEL ADRESH
+    MOVF    ADRESH, W   
+    BANKSEL LDR_VALUE
+    MOVWF   LDR_VALUE
+    RETURN
+
+decide_curtain:
+    BANKSEL LDR_VALUE
+    MOVF    LDR_VALUE, W
+    SUBLW   150
+    BTFSC   STATUS, 0
+    GOTO    open_c
+    MOVLW   100
+    MOVWF   DESIRED_CURTAIN
+    RETURN
+open_c:
+    CLRF    DESIRED_CURTAIN
+    RETURN
+
+drive_motor:
+    BANKSEL DESIRED_CURTAIN
+    MOVF    DESIRED_CURTAIN, W
+    SUBWF   CURRENT_CURTAIN, W
+    BTFSC   STATUS, 2
+    RETURN
+    BTFSS   STATUS, 0
+    GOTO    go_close
+    GOTO    go_open
+go_close:
+    INCF    STEP_INDEX, F
+    INCF    CURRENT_CURTAIN, F
+    GOTO    step_now
+go_open:
+    DECF    STEP_INDEX, F
+    DECF    CURRENT_CURTAIN, F
+step_now:
+    MOVF    STEP_INDEX, W
+    ANDLW   0x03
+    CALL    get_step
+    BANKSEL PORTB
+    MOVWF   PORTB
+    CALL    delay_short
+    RETURN
+
+get_step:
+    ADDLW   LOW(step_lut)
+    MOVWF   TEMP_W
+    MOVLW   HIGH(step_lut)
+    BTFSC   STATUS, 0
+    ADDLW   1
+    MOVWF   PCLATH
+    MOVF    TEMP_W, W
+    MOVWF   PCL
+step_lut:
+    RETLW   0x01
+    RETLW   0x02
+    RETLW   0x04
+    RETLW   0x08
+
+update_screen_connected:
+    MOVLW   0x80            
+    CALL    lcd_cmd
+    MOVLW   'L'
+    CALL    lcd_data
+    MOVLW   ':'
+    CALL    lcd_data
+    MOVF    LDR_VALUE, W
+    CALL    print_hex
+    MOVLW   ' '
+    CALL    lcd_data
+    MOVLW   'T'
+    CALL    lcd_data
+    MOVLW   ':'
+    CALL    lcd_data
+    MOVF    REMOTE_TEMP, W
+    CALL    print_decimal
+    MOVLW   'C'
+    CALL    lcd_data
+
+    MOVLW   0xC0            ; Alt satir baslangici
+    CALL    lcd_cmd
+    MOVLW   'P'
+    CALL    lcd_data
+    MOVLW   ':'
+    CALL    lcd_data
+    MOVF    CURRENT_CURTAIN, W
+    CALL    print_hex
+    MOVLW   '%'
+    CALL    lcd_data
+    
+    ; --- BMP180 PRESS VERISINI BURAYA EKLEDIM ---
+    MOVLW   ' '
+    CALL    lcd_data
+    MOVLW   'B'
+    CALL    lcd_data
+    MOVLW   ':'
+    CALL    lcd_data
+    MOVF    BMP_VAL, W      ; BMP180 bar degeri ekrana yazilir
+    CALL    print_decimal
+    RETURN
+
+lcd_cmd:
+    BANKSEL PORTD
+    BCF     PORTD, LCD_RS_BIT
+    GOTO    lcd_write
+lcd_data:
+    BANKSEL PORTD
+    BSF     PORTD, LCD_RS_BIT
+lcd_write:
+    MOVWF   TEMP_W
+    SWAPF   TEMP_W, W
+    CALL    lcd_send
+    MOVF    TEMP_W, W
+    CALL    lcd_send
+    CALL    delay_short
+    RETURN
+lcd_inject:
+    MOVWF   TEMP_W
+    CALL    lcd_send
+    CALL    delay_short
+    RETURN
+lcd_send:
+    ANDLW   0x0F
+    MOVWF   TEMP_STATUS
+    SWAPF   TEMP_STATUS, W
+    BANKSEL PORTD
+    MOVWF   TEMP_STATUS
+    MOVF    PORTD, W
+    ANDLW   0x0F
+    IORWF   TEMP_STATUS, W
+    MOVWF   PORTD
+    BSF     PORTD, LCD_EN_BIT
+    NOP
+    NOP
+    BCF     PORTD, LCD_EN_BIT
+    RETURN
+lcd_clear:
+    MOVLW   0x01
+    CALL    lcd_cmd
+    CALL    delay_long
+    RETURN
+
+print_hex:
+    MOVWF   DELAY_VAR2
+    SWAPF   DELAY_VAR2, W
+    CALL    hex_nib
+    MOVF    DELAY_VAR2, W
+    CALL    hex_nib
+    RETURN
+hex_nib:
+    ANDLW   0x0F
+    ADDLW   '0'
+    MOVWF   TEMP_W
+    SUBLW   '9'
+    BTFSC   STATUS, 0
+    GOTO    put_c
+    MOVF    TEMP_W, W
+    ADDLW   7
+    MOVWF   TEMP_W
+put_c:
+    MOVF    TEMP_W, W
+    CALL    lcd_data
+    RETURN
+
+print_decimal:
+    MOVWF   DELAY_VAR2      
+    CLRF    TEMP_W          
+div_10:
+    MOVLW   10
+    SUBWF   DELAY_VAR2, W
+    BTFSS   STATUS, 0       
+    GOTO    p_dec_res
+    MOVWF   DELAY_VAR2      
+    INCF    TEMP_W, F       
+    GOTO    div_10
+p_dec_res:
+    MOVF    TEMP_W, W
+    ADDLW   '0'
+    CALL    lcd_data        
+    MOVF    DELAY_VAR2, W
+    ADDLW   '0'
+    CALL    lcd_data        
+    RETURN
+
+delay_long:
+    MOVLW   100
+    MOVWF   DELAY_VAR
+dl1:MOVLW   250
+    MOVWF   DELAY_VAR2
+dl2:DECFSZ  DELAY_VAR2, F
+    GOTO    dl2
+    DECFSZ  DELAY_VAR, F
+    GOTO    dl1
+    RETURN
+
+delay_short:
+    MOVLW   100
+    MOVWF   DELAY_VAR2
+dss: DECFSZ  DELAY_VAR2, F
+    GOTO    dss
+    RETURN
+
+    END
